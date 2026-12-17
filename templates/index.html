@@ -204,6 +204,32 @@
         .mode-b:last-child { border-radius:0 3px 3px 0; }
         .mode-b:not(:first-child) { border-left:0; }
         .mode-b.on { background:#4a90d9; color:#fff; border-color:#4a90d9; }
+        .chart-tabs { display:flex; gap:4px; flex-wrap:wrap; }
+        .chart-tab {
+            padding:2px 8px; font-size:10px; border:1px solid #c8d3df;
+            background:#eef3f8; color:#416078; cursor:pointer; border-radius:3px;
+        }
+        .chart-tab:hover { background:#dfeaf4; }
+        .chart-tab.on { background:#2f78b7; color:#fff; border-color:#2f78b7; }
+        .wrench-config {
+            display:flex; align-items:center; gap:5px; flex-wrap:wrap;
+            margin-bottom:4px; padding:4px 6px;
+            border:1px solid #e3eaf1; border-radius:4px; background:#f8fafc;
+        }
+        .wrench-config label { color:#5c6f82; font-size:10px; white-space:nowrap; }
+        .wrench-config input {
+            flex:1; min-width:190px; padding:3px 6px;
+            border:1px solid #cbd5df; border-radius:3px; font-size:10px;
+            font-family:"SF Mono", Consolas, monospace;
+        }
+        .wrench-config button { padding:2px 8px; font-size:10px; }
+        .wrench-field-status { color:#8b98a5; font-size:10px; min-width:120px; }
+        .wrench-field-status.ok { color:#218c54; }
+        .wrench-field-status.missing { color:#c0392b; }
+        .force-plot-config { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:4px 12px; font-size:11px; color:#52687b; }
+        .force-plot-config select { padding:3px; border:1px solid #ccd6df; border-radius:4px; }
+        #force-plot-status { white-space:pre-line; overflow-wrap:anywhere; }
+        #force-plot-status.error { color:#b13b31; }
         .ch-reset {
             margin-left:auto; font-size:10px; padding:2px 8px;
             background:rgba(0,0,0,0.04); border:1px solid #ddd; border-radius:3px; cursor:pointer;
@@ -524,14 +550,31 @@
                     <div class="c">
                         <div class="ch-hdr">
                             <h3>数据图表</h3>
-                            <div class="mode-g">
+                            <div id="chart-tabs" class="chart-tabs"></div>
+                            <div id="state-action-modes" class="mode-g">
                                 <button class="mode-b on" data-mode="both" onclick="setChartMode('both')">State+Action</button>
                                 <button class="mode-b" data-mode="state" onclick="setChartMode('state')">仅 State</button>
                                 <button class="mode-b" data-mode="action" onclick="setChartMode('action')">仅 Action</button>
                             </div>
                             <button class="ch-reset" onclick="resetZoom()">重置缩放</button>
+                            </div>
+                        <div class="wrench-config">
+                            <label for="wrench-field">力值字段</label>
+                            <input id="wrench-field" list="wrench-field-options" value="observation.force" placeholder="observation.force">
+                            <datalist id="wrench-field-options"></datalist>
+                            <button class="bp" id="btn-apply-wrench" type="button">应用</button>
+                            <span id="wrench-field-status" class="wrench-field-status">加载数据集后检查字段</span>
                         </div>
-                        <p class="ch-hint">滚轮缩放 | 拖拽平移 | 点击=跳帧+选段 | 实线=State 虚线=Action</p>
+                        <p id="chart-hint" class="ch-hint">Scroll to zoom | Drag to pan | Click twice to select frames</p>
+                        <div class="force-plot-config">
+                            <label id="force-coordinate-control" hidden>力的坐标系
+                                <select id="force-coordinates" aria-label="力的坐标系">
+                                    <option value="base">基座坐标系</option>
+                                    <option value="tool">末端坐标系（link6）</option>
+                                </select>
+                            </label>
+                            <span id="force-plot-status">点击滤波电流、电流残差或末端三维力，按需计算当前片段。</span>
+                        </div>
                         <div class="ch-area">
                             <canvas id="main-chart"></canvas>
                         </div>
@@ -578,6 +621,6 @@
 
 <div id="tb"></div>
 <script src="{{ url_for('static', filename='dir_browser.js') }}"></script>
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js') }}?v=piper-force-20261026"></script>
 </body>
 </html>

@@ -14,6 +14,11 @@ const S = {
     dataset: null, episodes: [], curEp: null, curEpData: null,
     selEpisodes: new Set(), selFrames: new Set(),
     jointNames: [], jointGroups: {}, activeJoints: new Set(),
+    visualFeatures: {}, wrenchFeature: 'observation.force', chartGroup: 'state_action',
+    forceCoordinates: 'base',
+    modelBetaMode: 'latest',
+    modelHeatmapScale: 'log',
+    modelHeatmap: null,
     mergeDatasets: [],
     chart: null,            // 合并后的单一图表
     chartMode: 'both',      // 'both' | 'state' | 'action'
@@ -59,6 +64,228 @@ const COLORS = [
     '#77dd77','#6b5b95','#feb236','#d64161','#ff7b25','#00bcd4',
 ];
 
+const DEFAULT_WRENCH_FEATURE = 'observation.force';
+const WRENCH_GROUPS = {
+    force: { label: 'Force (fx / fy / fz)', indices: [0, 1, 2], unit: 'N' },
+    torque: { label: 'Torque (mx / my / mz)', indices: [3, 4, 5], unit: 'N·m' },
+};
+const PIPER_CHARTS = {
+    filtered_current: { label: '滤波电流', key: 'filtered_current_A', unit: 'A', axes: ['J1','J2','J3','J4','J5','J6'] },
+    current_residual: { label: '电流残差', key: 'filtered_residual_A', unit: 'A', axes: ['J1','J2','J3','J4','J5','J6'] },
+    end_force: { label: '末端三维力', unit: 'N（名义估计）', axes: ['Fx','Fy','Fz'] },
+};
+const MODEL_CHARTS = {
+    model_beta: {label: 'βᴵ / βᴿ / βᶠ', unit: '权重', axes: ['βᴵ 滤波电流', 'βᴿ 电流残差', 'βᶠ 末端力']},
+    model_attention: {label: '三支路注意力占比', key: 'observation.model.attention_mass', unit: '注意力质量', axes: ['I 滤波电流', 'R 电流残差', 'F 末端力']},
+    model_attention_heatmap: {label: '注意力热力图'},
+};
+
+function hasModelDiagnostics() {
+    return 'observation.model.beta_latest' in (S.visualFeatures || {}) &&
+        'observation.model.attention_history' in (S.visualFeatures || {});
+}
+
+function hasInsertionPhase() {
+    return 'insertion_phase' in (S.visualFeatures || {});
+}
+
+function modelMetricValue(frame, key, index) {
+    if (frame?.features?.['observation.model.diag_valid']?.[0] !== 1) return null;
+    const value = frame.features?.[key]?.[index];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function renderModelPlotControls() {
+    const area = $('main-chart')?.parentElement;
+    if (!area) return;
+    let controls = $('model-plot-controls');
+    if (!controls) {
+        controls = document.createElement('div'); controls.id = 'model-plot-controls';
+        controls.style.cssText = 'font-size:11px;padding:4px 10px;display:none;color:#52687b;';
+        area.parentElement.insertBefore(controls, area);
+    }
+    const group = S.chartGroup;
+    controls.style.display = MODEL_CHARTS[group] ? 'block' : 'none';
+    if (group === 'model_beta') {
+        controls.innerHTML = '<label>β显示：<select id="model-beta-mode"><option value="latest">最近有效历史时刻</option><option value="mean">历史窗口均值</option></select></label>　I=滤波电流，R=残差，F=名义末端力';
+        $('model-beta-mode').value = S.modelBetaMode;
+        $('model-beta-mode').onchange = event => { S.modelBetaMode = event.target.value; updateChart(S.curEpData.frames); };
+    } else if (group === 'model_attention_heatmap') {
+        controls.innerHTML = '<button id="model-heatmap-fullscreen">放大</button> <button id="model-heatmap-save">保存PNG</button> <label>色标：<select id="model-heatmap-scale"><option value="log">对数增强</option><option value="linear">线性</option></select></label>　<span id="model-heatmap-hint">横轴=轨迹帧，纵轴=100Hz历史槽；灰色=无效token。点击同步视频；色标仅改变颜色。</span>';
+        $('model-heatmap-scale').value = S.modelHeatmapScale;
+        $('model-heatmap-scale').onchange = event => { S.modelHeatmapScale = event.target.value; renderModelAttentionHeatmap(S.curEpData.frames); };
+        $('model-heatmap-fullscreen').onclick = () => $('model-attention-canvas')?.requestFullscreen?.();
+        $('model-heatmap-save').onclick = () => {
+            const canvas = $('model-attention-canvas'); if (!canvas) return;
+            const link = document.createElement('a'); link.download = 'v3_physical_attention_heatmap.png'; link.href = canvas.toDataURL(); link.click();
+        };
+    } else controls.textContent = '真实模型离线重放；注意力对4头、10次去噪和50个动作query取均值，不等同于因果贡献量。';
+}
+
+function attentionColor(value, maximum) {
+    const stops = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+    const fraction = Math.max(0, Math.min(1, value / Math.max(maximum, 1e-12)));
+    const level = (S.modelHeatmapScale === 'log' ? Math.log1p(1000*fraction)/Math.log1p(1000) : fraction) * 4;
+    const index = Math.min(3, Math.floor(level)), part = level - index;
+    const rgb = stops[index].map((v, i) => Math.round(v + part * (stops[index+1][i] - v)));
+    return `rgb(${rgb.join(',')})`;
+}
+
+function updateModelHeatmapCursor() {
+    const view = S.modelHeatmap, canvas = $('model-attention-canvas');
+    if (!view || !canvas || S.chartGroup !== 'model_attention_heatmap') return;
+    const ctx = canvas.getContext('2d'); ctx.drawImage(view.base, 0, 0);
+    const x = view.left + (Math.max(0, Math.min(view.frames.length-1, S.videoFrame)) + .5) / view.frames.length * view.plotWidth;
+    ctx.strokeStyle = '#e23a39'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, 24); ctx.lineTo(x, view.height-28); ctx.stroke();
+    ctx.fillStyle = '#ae2424'; ctx.fillText(`当前帧 ${S.videoFrame}`, view.left, 14);
+}
+
+function renderModelAttentionHeatmap(frames) {
+    const area = $('main-chart').parentElement;
+    let canvas = $('model-attention-canvas');
+    if (!canvas) {
+        canvas = document.createElement('canvas'); canvas.id = 'model-attention-canvas'; area.appendChild(canvas);
+        canvas._resizeObserver = new ResizeObserver(() => {
+            if (S.chartGroup === 'model_attention_heatmap' && S.curEpData?.frames?.length) {
+                requestAnimationFrame(() => renderModelAttentionHeatmap(S.curEpData.frames));
+            }
+        });
+        canvas._resizeObserver.observe(area);
+    }
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;background:white;cursor:crosshair;';
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(400, Math.round(rect.width)), height = Math.max(180, Math.round(rect.height));
+    canvas.width = width; canvas.height = height;
+    const base = document.createElement('canvas'); base.width = width; base.height = height;
+    const ctx = base.getContext('2d'); ctx.fillStyle = 'white'; ctx.fillRect(0, 0, width, height);
+    const left = 105, plotWidth = width-left-20, panelHeight = (height-63)/3;
+    let maximum = 0;
+    for (const frame of frames) for (const value of frame.features?.['observation.model.attention_history'] || []) maximum = Math.max(maximum, value);
+    ctx.font = '10px sans-serif'; ctx.fillStyle = '#354457';
+    ['I 滤波电流','R 电流残差','F 名义末端力'].forEach((label, branch) => {
+        const top = 27 + branch*panelHeight, plotHeight = panelHeight-10;
+        ctx.fillStyle = '#354457'; ctx.fillText(label, 3, top+11); ctx.fillText('约1s前', 42, top+25); ctx.fillText('最近可用', 35, top+plotHeight-2);
+        frames.forEach((frame, fi) => {
+            const values = frame.features?.['observation.model.attention_history'] || [];
+            const valid = frame.features?.['observation.model.attention_token_valid'] || [];
+            for (let slot=0;slot<100;slot++) {
+                const index = branch*100+slot;
+                ctx.fillStyle = valid[index] === 1 && Number.isFinite(values[index]) ? attentionColor(values[index],maximum) : '#e1e5e9';
+                ctx.fillRect(left+fi/frames.length*plotWidth, top+slot/100*plotHeight, plotWidth/frames.length+.5, plotHeight/100+.5);
+            }
+        });
+    });
+    ctx.fillStyle = '#354457'; ctx.fillText('帧 0',left,height-27); ctx.fillText(`帧 ${frames.length-1}`,width-65,height-27);
+    for (let i=0;i<160;i++) {const f=i/159,v=S.modelHeatmapScale==='log'?Math.expm1(f*Math.log1p(1000))/1000:f;ctx.fillStyle=attentionColor(v*maximum,maximum);ctx.fillRect(left+i,height-17,1,8);}
+    ctx.fillStyle='#354457';ctx.fillText(`0 → ${maximum.toPrecision(3)}（共用${S.modelHeatmapScale==='log'?'对数':'线性'}色标）`,left+170,height-9);
+    S.modelHeatmap = {base, left, plotWidth, height, panelHeight, frames};
+    canvas.onclick = event => {const box=canvas.getBoundingClientRect();const x=(event.clientX-box.left)*width/box.width;const index=Math.floor((x-left)/plotWidth*frames.length);if(index>=0&&index<frames.length){videoPause();S.videoFrame=index;videoSync();}};
+    canvas.ondblclick = () => canvas.requestFullscreen?.();
+    canvas.onfullscreenchange = () => { if(S.chartGroup==='model_attention_heatmap') requestAnimationFrame(()=>renderModelAttentionHeatmap(S.curEpData.frames)); };
+    canvas.onmousemove = event => {
+        const box=canvas.getBoundingClientRect(),x=(event.clientX-box.left)*width/box.width,y=(event.clientY-box.top)*height/box.height;
+        const fi=Math.floor((x-left)/plotWidth*frames.length),branch=Math.floor((y-27)/panelHeight);
+        const slot=Math.floor(((y-27)-branch*panelHeight)/(panelHeight-10)*100);
+        const hint=$('model-heatmap-hint');if(!hint||fi<0||fi>=frames.length||branch<0||branch>2||slot<0||slot>99)return;
+        const frame=frames[fi],index=branch*100+slot,valid=frame.features?.['observation.model.attention_token_valid']?.[index]===1;
+        const value=frame.features?.['observation.model.attention_history']?.[index],age=frame.features?.['observation.model.history_relative_time_s']?.[slot];
+        hint.textContent=`帧 ${fi} · ${['I','R','F'][branch]} · 历史槽 ${slot} (${(Number(age)*1000).toFixed(1)}ms) · ${valid ? Number(value).toPrecision(4) : '无效token'}`;
+    };
+    updateModelHeatmapCursor();
+}
+
+function forcePlotKey(spec) {
+    return spec.key || (S.forceCoordinates === 'tool' ? 'force_tool_N' : 'force_base_N');
+}
+
+function applyToolFyPresentation(plots, data) {
+    // Compatibility for an already running server; newer backends apply this themselves.
+    if (!plots.available || plots.metadata?.presentation) return plots;
+    const valueKey = 'observation.presentation.tool_fy_N';
+    const editKey = 'observation.presentation.tool_fy_edited';
+    const declared = data.visual_features || {};
+    if (!(valueKey in declared) && !(editKey in declared)) return plots;
+    if (!(valueKey in declared) || !(editKey in declared)) throw new Error('展示Fy缺少修订值或标记');
+    let edited = 0;
+    const frames = plots.frames.map((row, index) => {
+        const features = data.frames[index]?.features || {};
+        const value = features[valueKey], flag = features[editKey];
+        if (!Array.isArray(value) || value.length !== 1 || !Number.isFinite(value[0]) ||
+            !Array.isArray(flag) || flag.length !== 1 || ![0, 1].includes(flag[0])) {
+            throw new Error('展示Fy必须是有限单通道值，标记必须为0或1');
+        }
+        if (flag[0] === 0) return row;
+        if (!Array.isArray(row.force_tool_N)) throw new Error('展示修订不能填补无效力样本');
+        edited++;
+        return {...row, force_tool_original_N: [...row.force_tool_N],
+            force_tool_N: [row.force_tool_N[0], value[0], row.force_tool_N[2]], presentation_fy_edited: true};
+    });
+    return {...plots, frames, metadata: {...plots.metadata, presentation: {
+        display_only: true, coordinate_frame: 'tool', component: 'Fy', edited_frames: edited, value_field: valueKey,
+    }}};
+}
+
+function renderForcePlotStatus() {
+    const status = $('force-plot-status');
+    if (!status) return;
+    const data = S.curEpData;
+    if (S.chartGroup === 'insertion_phase') {
+        status.className = '';
+        status.textContent = '已保存的 insertion_phase：1=对准/插入阶段，0=其他阶段。点击曲线同步视频；这里直接读取数据集标签，不重新检测。';
+        const control=$('force-coordinate-control');if(control)control.hidden=true;
+        return;
+    }
+    if (MODEL_CHARTS[S.chartGroup]) {
+        status.className = '';
+        const step=data?.frames?.[0]?.features?.['observation.model.checkpoint_step']?.[0];
+        status.textContent = `V3真实模型离线重放，checkpoint ${step ?? '见导出说明'}。β为可靠性先验；注意力为动作专家对物理历史的分配。\n模型使用原始物理信息，Fy展示修订不作为模型输入。`;
+        const control=$('force-coordinate-control');if(control)control.hidden=true;
+        return;
+    }
+    const plots = data?.forcePlots;
+    status.className = data?.forcePlotError ? 'error' : '';
+    if (data?.forcePlotLoading) status.textContent = '正在回放当前片段的完整100Hz上下文，计算滤波电流、残差和末端力…';
+    else if (data?.forcePlotError) status.textContent = `力控图表无法计算：${data.forcePlotError}`;
+    else if (plots?.available === false) status.textContent = plots.message;
+    else if (plots?.metadata) {
+        const m = plots.metadata;
+        status.textContent = `${m.filter}；残差=滤波电流−无接触预测。100Hz回放后按视频帧因果对齐。\n` +
+            `有效电流 ${m.valid_current_frames}/${m.display_frames} 帧；有效力 ${m.valid_force_frames}/${m.display_frames} 帧。` +
+            '力为link6原点的名义估计，仅看趋势；无效/过期值显示为空缺。';
+        if (m.presentation) status.textContent += `\n此曲线含展示修订：末端系 Fy 共 ${m.presentation.edited_frames} 帧；原始值另存。`;
+    } else status.textContent = '点击滤波电流、电流残差或末端三维力，按需计算当前片段。';
+    const control = $('force-coordinate-control');
+    if (control) control.hidden = S.chartGroup !== 'end_force';
+}
+
+async function ensureForcePlots() {
+    const data = S.curEpData;
+    if (!data || data.forcePlots || data.forcePlotLoading || data.forcePlotError) return;
+    data.forcePlotLoading = true;
+    renderForcePlotStatus();
+    try {
+        const response = await fetch(`/api/episode/${data.episode_index}/force-plots`);
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        if (S.curEpData !== data) return;
+        if (result.available && result.frames.length !== data.frames.length) throw new Error('力控帧数与当前片段不一致，请重新打开片段');
+        data.forcePlots = applyToolFyPresentation(result, data);
+    } catch (error) {
+        if (S.curEpData === data) data.forcePlotError = error.message;
+    } finally {
+        data.forcePlotLoading = false;
+        if (S.curEpData === data) {
+            renderForcePlotStatus();
+            if (PIPER_CHARTS[S.chartGroup]) updateChart(data.frames);
+            renderFrameValues(S.videoFrame);
+        }
+    }
+}
+
+function getWrenchFeatureKey() {
+    return String(S.wrenchFeature || DEFAULT_WRENCH_FEATURE).trim() || DEFAULT_WRENCH_FEATURE;
+}
+
 // ═══════════════════════ API ═══════════════════════
 
 async function api(u, o={}) {
@@ -66,6 +293,113 @@ async function api(u, o={}) {
     catch(e) { toast(e.message,'error'); throw e; }
 }
 const post = (u,b) => api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+
+function hasWrenchFeature() {
+    const meta = S.visualFeatures?.[getWrenchFeatureKey()];
+    if (!meta) return false;
+    if (Array.isArray(meta.names) && meta.names.length >= 6) return true;
+    const shape = Array.isArray(meta.shape) ? meta.shape : [];
+    return Number(shape[shape.length - 1]) >= 6;
+}
+
+function wrenchAxisNames() {
+    const meta = S.visualFeatures?.[getWrenchFeatureKey()] || {};
+    const names = Array.isArray(meta.names) ? meta.names : [];
+    return names.length >= 6 ? names : ['fx', 'fy', 'fz', 'mx', 'my', 'mz'];
+}
+
+function renderWrenchFeatureOptions() {
+    const list = $('wrench-field-options');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const key of Object.keys(S.visualFeatures || {})) {
+        const option = document.createElement('option');
+        option.value = key;
+        list.appendChild(option);
+    }
+}
+
+function renderWrenchFeatureControl() {
+    const input = $('wrench-field');
+    const status = $('wrench-field-status');
+    if (input && document.activeElement !== input) input.value = getWrenchFeatureKey();
+    renderWrenchFeatureOptions();
+    if (!status) return;
+    if (!S.dataset) {
+        status.textContent = '加载数据集后检查字段';
+        status.className = 'wrench-field-status';
+        return;
+    }
+    if (hasWrenchFeature()) {
+        status.textContent = `已找到 ${getWrenchFeatureKey()}`;
+        status.className = 'wrench-field-status ok';
+    } else {
+        const available = Object.keys(S.visualFeatures || {});
+        status.textContent = available.length
+            ? `未找到；可选: ${available.join(', ')}`
+            : '未找到六维数值字段';
+        status.className = 'wrench-field-status missing';
+    }
+}
+
+function applyWrenchFeature() {
+    const input = $('wrench-field');
+    const key = input?.value.trim();
+    if (!key) return toast('请输入力值字段名', 'error');
+    S.wrenchFeature = key;
+    S.chartGroup = 'state_action';
+    renderChartTabs();
+    if (S.curEpData) {
+        renderFrameValues(S.videoFrame);
+        updateChart(S.curEpData.frames);
+    }
+    if (hasWrenchFeature()) {
+        toast(`已应用力值字段: ${key}`, 'success');
+    } else {
+        toast(`当前数据集未找到六维字段: ${key}`, 'error');
+    }
+}
+
+function renderChartTabs() {
+    const el = $('chart-tabs');
+    if (!el) return;
+
+    renderWrenchFeatureControl();
+
+    const tabs = [{ id: 'state_action', label: 'State + Action' }];
+    if (hasWrenchFeature()) {
+        tabs.push({ id: 'force', label: WRENCH_GROUPS.force.label });
+        tabs.push({ id: 'torque', label: WRENCH_GROUPS.torque.label });
+    }
+    if (S.dataset) for (const [id, spec] of Object.entries(PIPER_CHARTS)) tabs.push({id, label: spec.label});
+    if (hasModelDiagnostics()) for (const [id,spec] of Object.entries(MODEL_CHARTS)) tabs.push({id,label:spec.label});
+    if (hasInsertionPhase()) tabs.push({id:'insertion_phase',label:'插头阶段标签（0/1）'});
+    if (!tabs.some(tab => tab.id === S.chartGroup)) S.chartGroup = 'state_action';
+    el.innerHTML = tabs.map(tab =>
+        `<button class="chart-tab ${tab.id === S.chartGroup ? 'on' : ''}" data-chart-group="${tab.id}" onclick="setChartGroup('${tab.id}')">${tab.label}</button>`
+    ).join('');
+
+    const stateModes = $('state-action-modes');
+    if (stateModes) stateModes.style.display = S.chartGroup === 'state_action' ? 'flex' : 'none';
+    const wrenchConfig = document.querySelector('.wrench-config');
+    if (wrenchConfig) wrenchConfig.style.display = PIPER_CHARTS[S.chartGroup] || MODEL_CHARTS[S.chartGroup] || S.chartGroup==='insertion_phase' ? 'none' : 'flex';
+    const hint = $('chart-hint');
+    if (hint) {
+        hint.textContent = S.chartGroup === 'state_action'
+            ? 'Scroll to zoom | Drag to pan | Click twice to select frames | Solid=State, dashed=Action'
+            : 'Scroll to zoom | Drag to pan | Click twice to select frames | Current frame follows video';
+    }
+    renderForcePlotStatus();
+    renderModelPlotControls();
+}
+
+function setChartGroup(group) {
+    if (group !== 'state_action' && !PIPER_CHARTS[group] && !(MODEL_CHARTS[group] && hasModelDiagnostics()) && !(group==='insertion_phase' && hasInsertionPhase()) && !hasWrenchFeature()) group = 'state_action';
+    S.chartGroup = group;
+    renderChartTabs();
+    if (S.curEpData) updateChart(S.curEpData.frames);
+    if (PIPER_CHARTS[group]) void ensureForcePlots();
+}
 
 async function ensureUrdfRuntime() {
     if (THREE && OrbitControls && STLLoader && ColladaLoader && OBJLoader && MTLLoader && GLTFLoader && URDFLoader) {
@@ -424,8 +758,12 @@ async function loadDataset() {
     if (!path) return toast('请输入数据集路径','error');
     toast('正在加载...','info');
     const d = await post('/api/load',{path});
+    const requestedWrenchFeature = $('wrench-field')?.value.trim();
+    if (requestedWrenchFeature) S.wrenchFeature = requestedWrenchFeature;
     S.dataset=d.summary; S.episodes=d.episodes;
     S.jointNames=d.joint_names; S.jointGroups=d.joint_groups;
+    S.visualFeatures=d.visual_features || {};
+    S.chartGroup='state_action';
     S.selEpisodes.clear(); S.selFrames.clear();
     S.curEp=null; S.curEpData=null;
     S.mergeDatasets = [];
@@ -440,7 +778,7 @@ async function loadDataset() {
         if (S.urdf.jointMap.length) showJointMappingModal();
     }
     S.integrity = null;
-    renderSummary(); renderMergeQueue(); renderEpList(); renderJointSel(); hideDetail();
+    renderSummary(); renderMergeQueue(); renderEpList(); renderJointSel(); renderChartTabs(); hideDetail();
     $('save-path').value = path+'_edited';
     toast(`已加载: ${d.summary.total_episodes} ep, ${d.summary.total_frames} 帧`,'success');
     runIntegrityCheck();
@@ -569,6 +907,7 @@ async function viewEpisode(idx) {
     toast('加载 Episode...','info');
     const d = await api(`/api/episode/${idx}`);
     S.curEp=idx; S.curEpData=d; S.selFrames.clear(); S.chartClickState=0;
+    S.visualFeatures=d.visual_features || S.visualFeatures;
     S.urdf._detectedDegree = null;
     renderEpDetail(d); renderEpList();
     toast(`Ep ${idx}: ${d.frames.length} 帧`,'success');
@@ -1438,11 +1777,14 @@ function renderEpDetail(data) {
     $('vfl').textContent=`0 / ${Math.max(0,data.frames.length-1)}`;
     $('btn-vp').textContent='▶';
     renderVideos(data.videos);
+    S.visualFeatures=data.visual_features || S.visualFeatures;
+    renderChartTabs();
     updateChart(data.frames);
     renderFrameInfo(data.frames);
     renderFrameValues(0);
     renderUrdfPanel();
     syncUrdfPose();
+    if (PIPER_CHARTS[S.chartGroup]) void ensureForcePlots();
 }
 
 function hideDetail() {
@@ -1507,10 +1849,47 @@ function renderFrameValues(fi) {
         }
         h+='</table></div>';
     }
+    h += renderWrenchValues(f);
+    h += renderPiperValues(fi);
+    if (hasInsertionPhase()) {
+        const phase=f.features?.insertion_phase?.[0];
+        h+=`<div><div class="fgt">插头阶段标签</div><b style="color:${phase===1?'#15803d':'#64748b'}">insertion_phase=${phase===0||phase===1?phase:'—'}</b></div>`;
+    }
     grid.innerHTML=h;
+    updateModelHeatmapCursor();
 }
 
 // ═══════════════════════ 合并图表 ═══════════════════════
+
+function renderPiperValues(frameIndex) {
+    const row = S.curEpData?.forcePlots?.frames?.[frameIndex];
+    if (!row) return '';
+    const display = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value).toFixed(4) : '—';
+    let html = '<div><div class="fgt">PiPER 滤波电流 / 残差（A）</div><table class="ft"><tr><th>关节</th><th>滤波</th><th>残差</th></tr>';
+    for (let i = 0; i < 6; i++) html += `<tr><td>J${i+1}</td><td>${display(row.filtered_current_A?.[i])}</td><td>${display(row.filtered_residual_A?.[i])}</td></tr>`;
+    const force = row[S.forceCoordinates === 'tool' ? 'force_tool_N' : 'force_base_N'];
+    html += `</table><div class="fgt">末端三维力（${S.forceCoordinates === 'tool' ? '末端系' : '基座系'}，名义N）</div><table class="ft">`;
+    for (let i = 0; i < 3; i++) html += `<tr><td>${['Fx','Fy','Fz'][i]}</td><td>${display(force?.[i])}</td></tr>`;
+    return html + '</table></div>';
+}
+
+function renderWrenchValues(frame) {
+    if (!hasWrenchFeature()) return '';
+    const featureKey = getWrenchFeatureKey();
+    const values = frame?.features?.[featureKey] || [];
+    if (!Array.isArray(values) || values.length < 6) return '';
+    const names = wrenchAxisNames();
+    let h = `<div class="wrench-values"><div class="fgt">Force / Torque <small>(${featureKey})</small></div>`;
+    h += '<table class="ft"><tr><th>Channel</th><th>Value</th><th>Unit</th></tr>';
+    for (let i = 0; i < 6; i++) {
+        const group = i < 3 ? 'force' : 'torque';
+        const unit = WRENCH_GROUPS[group].unit;
+        const value = Number(values[i]);
+        const display = Number.isFinite(value) ? value.toFixed(4) : '-';
+        h += `<tr><td class="fjn">${names[i]}</td><td>${display}</td><td>${unit}</td></tr>`;
+    }
+    return `${h}</table></div>`;
+}
 
 const chartOverlay = {
     id:'chartOverlay',
@@ -1551,6 +1930,12 @@ const chartOverlay = {
 Chart.register(chartOverlay);
 
 function updateChart(frames) {
+    const heatmap = S.chartGroup === 'model_attention_heatmap';
+    $('main-chart').parentElement.style.minHeight = heatmap ? '360px' : (MODEL_CHARTS[S.chartGroup] || S.chartGroup==='insertion_phase' ? '210px' : '');
+    $('main-chart').parentElement.parentElement.style.flex = MODEL_CHARTS[S.chartGroup] || S.chartGroup==='insertion_phase' ? '0 0 auto' : '';
+    $('main-chart').style.display = heatmap ? 'none' : '';
+    const canvas=$('model-attention-canvas');if(canvas)canvas.style.display=heatmap?'block':'none';
+    if (heatmap) { if(S.chart){S.chart.destroy();S.chart=null;} renderModelAttentionHeatmap(frames); return; }
     if (!frames||!frames.length) return;
     const labels=frames.map(f=>f.frame_index);
     const joints=Array.from(S.activeJoints);
@@ -1560,8 +1945,9 @@ function updateChart(frames) {
 function buildChart(labels,frames,joints) {
     if (S.chart) { S.chart.destroy(); S.chart=null; }
     const ds=[], mode=S.chartMode, showS=(mode==='both'||mode==='state'), showA=(mode==='both'||mode==='action');
+    const group = S.chartGroup;
 
-    for (const jn of joints) {
+    if (group === 'state_action') for (const jn of joints) {
         const ji=S.jointNames.indexOf(jn); if(ji<0) continue;
         const c=COLORS[ji%COLORS.length];
         if (showS) ds.push({
@@ -1573,6 +1959,56 @@ function buildChart(labels,frames,joints) {
             label: mode==='both'?`${jn} (A)`:jn,
             data: frames.map(f=>{const a=f.action;return(a&&ji<a.length)?a[ji]:null;}),
             borderColor:c, borderWidth:1, borderDash:[5,3], pointRadius:0, pointHitRadius:6, tension:0, fill:false,
+        });
+    }
+
+    if (group !== 'state_action' && group !== 'insertion_phase' && !PIPER_CHARTS[group] && !MODEL_CHARTS[group]) {
+        const spec = WRENCH_GROUPS[group];
+        const names = wrenchAxisNames();
+        const featureKey = getWrenchFeatureKey();
+        for (const axisIndex of (spec?.indices || [])) {
+            const axisName = names[axisIndex] || `axis_${axisIndex}`;
+            ds.push({
+                label: `${axisName} (${spec.unit})`,
+                data: frames.map(frame => {
+                    const values = frame.features?.[featureKey] || [];
+                    return axisIndex < values.length ? values[axisIndex] : null;
+                }),
+                borderColor: COLORS[axisIndex % COLORS.length],
+                borderWidth: 1.8,
+                borderDash: [],
+                pointRadius: 0,
+                pointHitRadius: 6,
+                tension: 0,
+                fill: false,
+            });
+        }
+    }
+
+    const piperSpec = PIPER_CHARTS[group];
+    const modelSpec = MODEL_CHARTS[group];
+    if (group === 'insertion_phase') ds.push({
+        label:'insertion_phase：1=对准/插入，0=其他',
+        data:frames.map(frame=>{const value=frame.features?.insertion_phase?.[0];return value===0||value===1?value:null;}),
+        stepped:true,borderColor:'#15803d',backgroundColor:'rgba(134,239,172,.45)',
+        borderWidth:2,pointRadius:0,fill:'origin',spanGaps:false,
+    });
+    if (modelSpec?.axes) {
+        const key = group === 'model_beta' ? `observation.model.beta_${S.modelBetaMode === 'mean' ? 'window_mean' : 'latest'}` : modelSpec.key;
+        modelSpec.axes.forEach((axis,index)=>ds.push({label:axis,data:frames.map(frame=>modelMetricValue(frame,key,index)),
+            borderColor:COLORS[index],borderWidth:1.8,pointRadius:0,pointHitRadius:6,spanGaps:false,tension:0,fill:false}));
+    }
+    if (piperSpec) {
+        const rows = S.curEpData?.forcePlots?.frames || [];
+        const key = forcePlotKey(piperSpec);
+        piperSpec.axes.forEach((axis, index) => {
+            ds.push({label: `${axis} (${piperSpec.unit})`,
+                data: frames.map((_, fi) => {
+                    const value = rows[fi]?.[key]?.[index];
+                    return value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value) : null;
+                }),
+                borderColor: COLORS[index], borderWidth: 1.8, pointRadius: 0, pointHitRadius: 6,
+                tension: 0, fill: false, spanGaps: false});
         });
     }
 
@@ -1588,7 +2024,7 @@ function buildChart(labels,frames,joints) {
             },
             scales:{
                 x:{title:{display:true,text:'帧',font:{size:10}},ticks:{maxTicksLimit:20,font:{size:9}}},
-                y:{title:{display:true,text:'值',font:{size:10}},ticks:{font:{size:9}}},
+                y:{title:{display:true,text:modelSpec ? modelSpec.unit : (piperSpec ? piperSpec.unit : '值'),font:{size:10}},ticks:{font:{size:9},...(group==='insertion_phase'?{stepSize:1}:{})},...(modelSpec||group==='insertion_phase'?{min:0,max:1}:{})},
             },
             onClick:(_ev,_el,chart)=>{
                 const rect=chart.canvas.getBoundingClientRect();
@@ -1828,11 +2264,17 @@ async function openDirBrowser(targetInputId) {
 // ═══════════════════════ 初始化 ═══════════════════════
 
 document.addEventListener('DOMContentLoaded',()=>{
+    $('force-coordinates').addEventListener('change', event => {
+        S.forceCoordinates = event.target.value === 'tool' ? 'tool' : 'base';
+        if (S.curEpData && S.chartGroup === 'end_force') updateChart(S.curEpData.frames);
+        renderFrameValues(S.videoFrame);
+    });
     renderUrdfPanel();
     renderMergeQueue();
     $('btn-load').addEventListener('click',loadDataset);
     $('btn-merge-add').addEventListener('click',addMergeDataset);
     $('btn-save').addEventListener('click',doSave);
+    $('btn-apply-wrench').addEventListener('click', applyWrenchFeature);
     $('btn-browse-ds').addEventListener('click',()=>openDirBrowser('ds-path'));
     $('btn-browse-merge').addEventListener('click',()=>openDirBrowser('merge-path'));
     $('btn-browse-save').addEventListener('click',()=>openDirBrowser('save-path'));
@@ -1892,6 +2334,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     $('btn-urdf-reset').addEventListener('click',resetUrdfCamera);
     $('sel-all').addEventListener('change',e=>toggleSelAll(e.target.checked));
     $('ds-path').addEventListener('keydown',e=>{if(e.key==='Enter')loadDataset();});
+    $('wrench-field').addEventListener('keydown',e=>{if(e.key==='Enter')applyWrenchFeature();});
     $('merge-path').addEventListener('keydown',e=>{if(e.key==='Enter')addMergeDataset();});
     $('fr-to').addEventListener('keydown',e=>{if(e.key==='Enter')addFrameRange();});
     document.addEventListener('keydown',e=>{
@@ -1928,5 +2371,6 @@ Object.assign(window, {
     showJointMappingModal,
     rmRange,
     setChartMode,
+    applyWrenchFeature,
     resetZoom,
 });

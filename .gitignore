@@ -30,6 +30,7 @@ ENV/
 
 # 测试 / 覆盖率
 .pytest_cache/
+.ruff_cache/
 .tox/
 .coverage
 .coverage.*

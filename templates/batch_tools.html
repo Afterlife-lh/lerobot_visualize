@@ -132,6 +132,13 @@
         }
         .status.error { background: #fff1f0; color: #b42318; }
         .status.ok { background: #ecfdf3; color: #067647; }
+        .status.warning { background: #fffaeb; color: #854a0e; }
+        .force-quality { display: none; margin-bottom: 16px; padding: 12px; background: #ecfdf3; border: 1px solid #abefc6; border-radius: 8px; font-size: 12px; }
+        .force-quality.warning { background: #fffaeb; border-color: #fedf89; }
+        .force-quality p { margin-top: 8px; line-height: 1.5; }
+        .quality-scroll { max-height: 300px; overflow: auto; margin-top: 10px; }
+        .quality-scroll table { width: 100%; border-collapse: collapse; font-size: 11px; }
+        .quality-scroll td, .quality-scroll th { padding: 7px; border-bottom: 1px solid #e2e7ec; text-align: left; }
         .progress-box {
             display: none; margin-top: 14px; border: 1px solid #d9e3ec;
             border-radius: 8px; background: #fafcff; padding: 12px;
@@ -171,6 +178,17 @@
         }
         .dir-item:hover { background: #eaf2ff; }
         .dir-item.parent { color: #1f7aec; font-weight: 650; }
+        .plug-videos { display:flex;gap:8px;flex-wrap:wrap;margin:10px 0; }
+        .plug-videos figure { flex:1;min-width:180px;max-width:49%; }
+        .plug-videos video { width:100%;background:#111; }
+        .plug-videos figcaption { font-size:12px;color:#52616d; }
+        .plug-current { padding:8px;background:#eef3f8;font-weight:700;border-radius:5px; }
+        .plug-current.positive { background:#dcfce7;color:#166534; }
+        #plug-review { display:none;padding:12px;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:14px; }
+        #plug-timeline svg { width:100%;height:74px;cursor:pointer; }
+        #plug-slider { width:100%;margin:8px 0; }
+        .plug-buttons { display:flex;gap:6px;flex-wrap:wrap;margin:8px 0; }
+        .plug-help { font-size:12px;line-height:1.6;color:#52616d;margin:8px 0; }
         @media (max-width: 940px) {
             main { grid-template-columns: 1fr; padding: 14px; }
             .summary { grid-template-columns: 1fr; }
@@ -255,8 +273,37 @@
                     <input id="skip-video-stats" type="checkbox">
                     保存时跳过视频统计，仍计算 state/action
                 </label>
+                <label class="check">
+                    <input id="trim-force-control" type="checkbox">
+                    是否裁剪电流力控（李豪课题用）
+                </label>
+                <div class="field">
+                    <small>同步裁剪 dual_rate 电流/夹爪反馈、发送目标及帧时间，并重编号。
+                    另存完整原始上下文用于精确滤波重放；检查超过 30ms 的采样间隔和反馈年龄，仅警告不自动删帧。
+                    请使用未裁剪原始数据和全新输出目录。</small>
+                </div>
             </div>
 
+            <div class="group">
+                <label class="check">
+                    <input id="add-success-labels" type="checkbox">
+                    结束标志添加（秦锋实验用）
+                </label>
+                <div class="field">
+                    <small>从待裁剪的尾部静止段起点保留最多 1 秒（不足则全部保留），这些帧标为 success=1，其他保留帧为 0。
+                    与所选裁剪共享帧区间，最后写入标签；只勾选此项时仅裁掉多余尾部静止帧，开头不变。
+                    没有有效尾部静止段时全部标 0 并警告。勾选表示你已确认轨迹确实成功结束；静止不代表任务一定成功。
+                    若已有 success 字段，将按本次规则重新生成；必须另存到全新目录。</small>
+                </div>
+            </div>
+
+            <div class="group">
+                <label class="check"><input id="add-plug-labels" type="checkbox">插头对准插入阶段标签（李豪课题用）</label>
+                <small>自动定位停顿候选，从所选停顿的中位帧到松爪帧（含两端）标为 insertion_phase=1，其他帧为0。
+                默认选择最早的较明确候选；支持视频确认、切换候选、手动改边界或设为全0。
+                松爪默认按夹爪较停顿宽度持续增大至少5mm判定，需核对画面。
+                有 dual_rate 时自动保留并同步处理高频侧录；必须另存新目录，不覆盖 success。</small>
+            </div>
             <div class="actions">
                 <button class="secondary" id="preview-btn">预览</button>
                 <button class="primary" id="run-btn">执行并保存</button>
@@ -273,6 +320,9 @@
         <section class="result">
             <h2>预览结果</h2>
             <div id="summary" class="summary"></div>
+            <div id="force-quality" class="force-quality"></div>
+            <div id="success-labels-report" class="force-quality"></div>
+            <div id="plug-labels-report" class="force-quality"></div>
             <div class="episode-preview">
                 <div class="episode-toolbar">
                     <div class="field">
@@ -284,6 +334,7 @@
                     <div class="empty" id="affected-note">尚未预览</div>
                 </div>
                 <div id="episode-info" class="episode-info"></div>
+                <div id="plug-review"></div>
                 <div id="curve-panel">
                     <div class="empty">尚未预览</div>
                 </div>
@@ -307,5 +358,6 @@
     </div>
 
     <script src="/static/batch_tools.js"></script>
+    <script src="/static/plug_alignment.js"></script>
 </body>
 </html>

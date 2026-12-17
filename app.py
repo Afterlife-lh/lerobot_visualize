@@ -40,8 +40,14 @@ except ImportError:
 
 import image_analyzer as img_analyzer
 import dataset_batch_tools as batch_tools
+import success_labels
+import plug_alignment_labels as plug_labels
+import dataset_export_metadata as export_metadata
+import force_control_crop as force_crop
 import dataset_field_editor as field_editor
 import video_transcoder
+import force_zero_service as force_zero
+from force_plot_service import ForcePlotService
 from training_check_service import TrainingCheckService
 from stats_verify_service import StatsVerifyService
 from health_check_service import HealthCheckService
@@ -63,6 +69,17 @@ _save_progress = {
     "detail": "",
     "current": 0,
     "total": 0,
+}
+_force_zero_progress_lock = threading.Lock()
+_force_zero_progress = {
+    "running": False,
+    "stage": "idle",
+    "title": "空闲",
+    "detail": "",
+    "current": 0,
+    "total": 0,
+    "error": None,
+    "result": None,
 }
 _urdf_assets = {}
 
@@ -133,6 +150,38 @@ def get_save_progress():
         data["percent"] = max(0, min(100, round(current * 100 / total)))
     else:
         data["percent"] = None
+    return data
+
+
+def set_force_zero_progress(
+    stage,
+    title,
+    detail="",
+    current=0,
+    total=0,
+    running=True,
+    error=None,
+    result=None,
+):
+    with _force_zero_progress_lock:
+        _force_zero_progress.update({
+            "running": bool(running),
+            "stage": stage,
+            "title": title,
+            "detail": detail or "",
+            "current": int(current),
+            "total": int(total),
+            "error": error,
+            "result": result,
+        })
+
+
+def get_force_zero_progress():
+    with _force_zero_progress_lock:
+        data = dict(_force_zero_progress)
+    total = max(0, int(data.get("total", 0) or 0))
+    current = max(0, int(data.get("current", 0) or 0))
+    data["percent"] = max(0, min(100, round(current * 100 / total))) if total else 0
     return data
 
 
@@ -252,6 +301,7 @@ class DatasetEditor:
         self._orig_video_files = {}     # original_ep_idx -> {cam_name: abs_path}
         self._orig_ep_lengths = {}      # original_ep_idx -> 原始帧数
         self.modified = False
+        self.force_plots = ForcePlotService(self.root)
         self._load()
         self.joint_names, self.joint_groups = self._detect_joint_info()
 
@@ -595,6 +645,40 @@ class DatasetEditor:
             "modified": self.modified,
         }
 
+    def get_visual_features(self):
+        """Return non-image numeric features that can be plotted in the editor."""
+        system_columns = {
+            "timestamp",
+            "frame_index",
+            "episode_index",
+            "index",
+            "task_index",
+        }
+        numeric_dtypes = {
+            "bool",
+            "int8", "int16", "int32", "int64",
+            "uint8", "uint16", "uint32", "uint64",
+            "float16", "float32", "float64",
+        }
+        features = self.info.get("features", {}) or {}
+        result = {}
+        for key, meta in features.items():
+            if key in {"observation.state", "action"} or key in system_columns:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            dtype = str(meta.get("dtype", "")).lower()
+            if dtype in {"image", "video"} or dtype not in numeric_dtypes:
+                continue
+            if not any(key in df.columns for df in self.episode_data.values()):
+                continue
+            result[key] = {
+                "dtype": meta.get("dtype"),
+                "shape": list(meta.get("shape") or []),
+                "names": self._extract_feature_names(key),
+            }
+        return result
+
     def get_episodes(self):
         result = []
         for em in self.episodes_meta:
@@ -616,6 +700,11 @@ class DatasetEditor:
         df = self.episode_data[ep_idx]
         n = len(df)
         frames = []
+        visual_features = self.get_visual_features()
+        feature_rows = {
+            key: df[key].tolist() if key in df.columns else [None] * n
+            for key in visual_features
+        }
 
         frame_indices = df["frame_index"].tolist() if "frame_index" in df.columns else list(range(n))
         timestamps = df["timestamp"].tolist() if "timestamp" in df.columns else [0.0] * n
@@ -631,10 +720,19 @@ class DatasetEditor:
                 "timestamp": float(timestamps[i]) if timestamps[i] is not None else 0.0,
                 "state": self._to_list(states[i]),
                 "action": self._to_list(actions[i]),
+                "features": {
+                    key: self._feature_to_list(values[i])
+                    for key, values in feature_rows.items()
+                },
             })
 
         videos = self._get_video_urls(ep_idx)
-        return {"episode_index": ep_idx, "frames": frames, "videos": videos}
+        return {
+            "episode_index": ep_idx,
+            "frames": frames,
+            "videos": videos,
+            "visual_features": visual_features,
+        }
 
     def _get_video_urls(self, ep_idx):
         orig_idx = self._orig_indices.get(ep_idx, ep_idx)
@@ -652,6 +750,17 @@ class DatasetEditor:
                 return [float(x) for x in val]
             except (TypeError, ValueError):
                 return []
+        return []
+
+    @staticmethod
+    def _feature_to_list(val):
+        """Normalize a numeric custom feature to a JSON-safe list."""
+        if isinstance(val, (np.ndarray, list, tuple)):
+            return DatasetEditor._to_list(val)
+        if isinstance(val, np.generic):
+            val = val.item()
+        if isinstance(val, (bool, int, float)):
+            return [float(val)]
         return []
 
     @staticmethod
@@ -2267,7 +2376,7 @@ class DatasetEditor:
         }
 
     def _reencode_video(self, src_path, keep_frame_indices, dst_path,
-                        cached_params=None):
+                        cached_params=None, *, exact_frame_selection=False):
         """用 ffmpeg select 滤镜重编码视频, 仅保留指定帧, 匹配源编码格式。
         cached_params: 预先探测的编码参数, 避免重复 ffprobe。
         """
@@ -2310,11 +2419,14 @@ class DatasetEditor:
             cmd += ["-preset", "12"]
         elif encoder == "libx265":
             cmd += ["-preset", "fast"]
+        if exact_frame_selection:
+            # Do not duplicate selected frames to fill gaps left by trimming.
+            cmd += ["-vsync", "0"]
         cmd += ["-movflags", "+faststart", "-an", dst_path]
 
         try:
             result = subprocess.run(
-                cmd, capture_output=True, timeout=600)
+                cmd, check=False, capture_output=True, timeout=600)
             if result.returncode == 0:
                 return True
             else:
@@ -3033,12 +3145,24 @@ class DatasetEditor:
     def compute_episode_stats(self, video_paths_by_episode=None, progress_cb=None,
                               skip_video_stats=False):
         """计算每个 episode 的统计数据 (lerobot v2.1 格式)"""
-        features = self.info.get("features", {})
-        vector_cols = [c for c in ("observation.state", "action")
-                       if any(c in df.columns for df in self.episode_data.values())]
         scalar_cols = [c for c in ("timestamp", "frame_index", "episode_index",
                                     "index", "task_index")
                        if any(c in df.columns for df in self.episode_data.values())]
+        scalar_col_set = set(scalar_cols)
+        numeric_dtypes = {
+            "bool",
+            "int8", "int16", "int32", "int64",
+            "uint8", "uint16", "uint32", "uint64",
+            "float16", "float32", "float64",
+        }
+        features = self.info.get("features", {}) or {}
+        vector_cols = [
+            key for key, meta in features.items()
+            if key not in scalar_col_set
+            and isinstance(meta, dict)
+            and str(meta.get("dtype", "")).lower() in numeric_dtypes
+            and any(key in df.columns for df in self.episode_data.values())
+        ]
         image_cols = []
         if not skip_video_stats:
             image_cols = [
@@ -3073,8 +3197,17 @@ class DatasetEditor:
             for col in vector_cols:
                 if col not in df.columns:
                     continue
-                vals = [self._to_list(v) for v in df[col].tolist() if v is not None]
-                valid = [v for v in vals if len(v) > 0]
+                feature_meta = features.get(col, {}) or {}
+                shape = feature_meta.get("shape") if isinstance(feature_meta, dict) else None
+                try:
+                    expected_dim = int(shape[-1]) if shape else None
+                except (TypeError, ValueError, IndexError):
+                    expected_dim = None
+                vals = [self._feature_to_list(v) for v in df[col].tolist() if v is not None]
+                valid = [
+                    v for v in vals
+                    if len(v) > 0 and (expected_dim is None or len(v) == expected_dim)
+                ]
                 if valid:
                     stats[col] = self._compute_feature_stats(
                         np.array(valid, dtype=np.float64))
@@ -3158,22 +3291,21 @@ class DatasetEditor:
     # ─── 保存 ───
 
     def save_as(self, output_path: str, progress_cb=None, append_paths=None,
-                skip_video_stats=False):
+                skip_video_stats=False, *,
+                force_control_crop: force_crop.ForceControlCropPlan | None = None,
+                strict_video_crop=False):
         """另存为新数据集 (含重算的统计元数据，可在尾部拼接额外数据集)"""
         out = Path(output_path).resolve()
+        if force_control_crop is not None:
+            if append_paths:
+                raise ValueError("电流力控同步裁剪暂不支持同时追加拼接其他数据集。")
+            force_crop.validate_output_path(force_control_crop, output_root=out)
 
         def report(stage, title, detail="", current=0, total=0):
             if progress_cb:
                 progress_cb(stage, title, detail, current, total)
 
-        report("prepare", "正在准备保存", "正在创建输出目录...", 0, 1)
-        if out.exists():
-            shutil.rmtree(out)
-        out.mkdir(parents=True, exist_ok=True)
-
-        meta_dir = out / "meta"
-        meta_dir.mkdir()
-
+        report("prepare", "正在准备保存", "正在构建导出计划...", 0, 1)
         self._refresh_info()
         save_sources, merged_tasks = self._build_save_sources(append_paths or [], report)
 
@@ -3241,8 +3373,24 @@ class DatasetEditor:
         merged_info["total_frames"] = int(total_frames)
         merged_info["total_tasks"] = len(merged_tasks)
         merged_info["chunks_size"] = int(merged_info.get("chunks_size", 1000) or 1000)
+        merged_info["total_chunks"] = len({
+            job["output_episode_index"] // merged_info["chunks_size"]
+            for job in save_jobs
+        })
+        merged_info["total_videos"] = 0  # Finalized after actual video export below.
+        merged_info["splits"] = export_metadata.remap_episode_splits(
+            (job["editor"].info.get("splits"), job["orig_idx"], job["output_episode_index"])
+            for job in save_jobs
+        )
         merged_info["data_path"] = "data/chunk-{chunk_index:03d}/episode_{episode_index:06d}.parquet"
         merged_info["video_path"] = "videos/chunk-{chunk_index:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+
+        # Validate the full plan before touching an existing output directory.
+        if force_control_crop is None and out.exists():
+            shutil.rmtree(out)
+        out.mkdir(parents=True, exist_ok=force_control_crop is None)
+        meta_dir = out / "meta"
+        meta_dir.mkdir()
 
         # ── info.json / episodes.jsonl / tasks.jsonl ──
         report("write_meta", "正在写入元数据", "正在写入 info / episodes / tasks ...", 0, 3)
@@ -3367,7 +3515,8 @@ class DatasetEditor:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_map = {
                     pool.submit(
-                        self._reencode_video, src, keep, dst, src_params
+                        self._reencode_video, src, keep, dst, src_params,
+                        **({"exact_frame_selection": True} if strict_video_crop else {}),
                     ): (src, dst)
                     for src, keep, dst in encode_tasks
                 }
@@ -3379,6 +3528,11 @@ class DatasetEditor:
                         log.warning(f"编码异常: {e}")
                         ok = False
                     if not ok:
+                        if force_control_crop is not None or strict_video_crop:
+                            raise RuntimeError(
+                                "视频裁剪失败；电流力控同步或结束标志模式禁止回退复制未裁剪视频。"
+                                "本次输出不完整，请检查 ffmpeg 后另存到新目录。"
+                            )
                         shutil.copy2(src, dst)
                         failed += 1
                     log.info(f"视频编码进度: {i}/{len(encode_tasks)}")
@@ -3392,6 +3546,28 @@ class DatasetEditor:
 
             if failed:
                 log.warning(f"{failed} 个视频重编码失败, 已回退复制原始文件")
+
+        if strict_video_crop:
+            for job in save_jobs:
+                index = job["output_episode_index"]
+                for key in video_keys:
+                    if features[key].get("dtype") != "video":
+                        continue
+                    path = saved_video_paths.get(index, {}).get(key)
+                    stream = self._probe_video_stream(path) if path else None
+                    if stream is None or stream.get("nb_frames") != job["length"]:
+                        raise RuntimeError(
+                            f"episode {index} / {key}: 视频缺失、无法探测或帧数不匹配，"
+                            "不能导出结束标志；本次输出不完整，请检查后另存新目录。"
+                        )
+
+        # Count files that were actually exported, not the input's old count or
+        # declared camera count (a source can have a missing camera file).
+        merged_info["total_videos"] = sum(
+            len(paths) for paths in saved_video_paths.values()
+        )
+        with open(meta_dir / "info.json", "w", encoding="utf-8") as f:
+            json.dump(merged_info, f, indent=2, ensure_ascii=False)
 
         # ── stats.json + episodes_stats.jsonl ──
         stats_detail = "正在重算 state/action 等数值统计..."
@@ -3445,6 +3621,10 @@ class DatasetEditor:
             self.tasks = original_state["tasks"]
             self.info = original_state["info"]
 
+        if force_control_crop is not None:
+            force_crop.export_force_control_crop(
+                force_control_crop, output_root=out, progress_cb=report,
+            )
         self.modified = False
         report("done", "保存完成", f"数据集已保存到: {out}", 1, 1)
         log.info(f"数据集已保存到: {out}")
@@ -3494,6 +3674,11 @@ def converter_page():
 @app.route("/batch-tools")
 def batch_tools_page():
     return render_template("batch_tools.html")
+
+
+@app.route("/force-zero")
+def force_zero_page():
+    return render_template("force_zero.html")
 
 
 @app.route("/field-editor")
@@ -3586,6 +3771,7 @@ def api_load():
             "episodes": _editor.get_episodes(),
             "joint_names": _editor.joint_names,
             "joint_groups": _editor.joint_groups,
+            "visual_features": _editor.get_visual_features(),
         })
     except Exception as e:
         log.exception("加载数据集失败")
@@ -3926,6 +4112,20 @@ def api_episode(ep_idx):
     return jsonify(data)
 
 
+@app.route("/api/episode/<int:ep_idx>/force-plots")
+def api_episode_force_plots(ep_idx):
+    editor = _editor
+    if editor is None:
+        return jsonify({"error": "未加载数据集"}), 400
+    if ep_idx not in editor.episode_data:
+        return jsonify({"error": f"Episode {ep_idx} 不存在"}), 404
+    try:
+        return jsonify(editor.force_plots.episode(editor, ep_idx))
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        log.exception("计算 Episode %s 力控图表失败", ep_idx)
+        return jsonify({"error": str(error)}), 422
+
+
 @app.route("/api/video")
 def api_video():
     if _editor is None:
@@ -4237,6 +4437,95 @@ def api_save():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/force-zero/progress")
+def api_force_zero_progress():
+    return jsonify(get_force_zero_progress())
+
+
+@app.route("/api/force-zero/start", methods=["POST"])
+def api_force_zero_start():
+    data = request.get_json() or {}
+    input_path = str(data.get("input_path", "")).strip()
+    output_path = str(data.get("output_path", "")).strip()
+    force_key = str(
+        data.get("force_key", force_zero.DEFAULT_FORCE_KEY)
+        or force_zero.DEFAULT_FORCE_KEY
+    ).strip()
+    baseline_frames = data.get("baseline_frames", force_zero.DEFAULT_BASELINE_FRAMES)
+
+    try:
+        input_root, output_root = force_zero.validate_paths(input_path, output_path)
+        baseline_frames = int(baseline_frames)
+        if baseline_frames <= 0:
+            raise ValueError("归零帧数必须是正整数")
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    with _force_zero_progress_lock:
+        if _force_zero_progress.get("running"):
+            return jsonify({"error": "已有力值归零任务正在运行，请等待任务结束"}), 409
+        _force_zero_progress.update({
+            "running": True,
+            "stage": "prepare",
+            "title": "正在准备力值归零",
+            "detail": "等待后台任务开始...",
+            "current": 0,
+            "total": 1,
+            "error": None,
+            "result": None,
+        })
+
+    def progress_cb(stage, title, detail, current, total):
+        # save_as emits its own "done" callback before this worker has attached
+        # the final result payload; publish the authoritative done state below.
+        if stage == "done":
+            return
+        set_force_zero_progress(
+            stage, title, detail, current, total, running=True,
+            error=None, result=None,
+        )
+
+    def worker():
+        try:
+            result = force_zero.process_force_zero_dataset(
+                DatasetEditor,
+                str(input_root),
+                str(output_root),
+                progress_cb=progress_cb,
+                force_key=force_key,
+                baseline_frames=baseline_frames,
+            )
+            set_force_zero_progress(
+                "done",
+                "力值归零完成",
+                f"新数据集已保存到: {output_root}",
+                1,
+                1,
+                running=False,
+                error=None,
+                result=result,
+            )
+        except Exception as exc:
+            log.exception("力值归零处理失败")
+            set_force_zero_progress(
+                "error",
+                "力值归零失败",
+                str(exc),
+                0,
+                0,
+                running=False,
+                error=str(exc),
+                result=None,
+            )
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify({
+        "success": True,
+        "input_path": str(input_root),
+        "output_path": str(output_root),
+    })
+
+
 def _batch_options_from_request(data):
     def opt_int(name, default=None):
         val = data.get(name, default)
@@ -4267,20 +4556,62 @@ def _build_batch_editor_and_plan(data, include_curves=False):
     if not input_path:
         raise ValueError("请指定输入数据集路径")
     opts = _batch_options_from_request(data)
+    add_success = data.get("add_success_labels", False)
+    add_plug = data.get("add_plug_labels", False)
+    trim_force = data.get("trim_force_control", False)
+    for name, value in (("add_success_labels", add_success), ("add_plug_labels", add_plug), ("trim_force_control", trim_force)):
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} 必须是布尔值。")
     if (
         not opts["auto_length_iqr"]
         and not opts["trim_static_edges"]
+        and not add_success
+        and not add_plug
+        and not trim_force
     ):
-        raise ValueError("至少需要启用 IQR 长度自动删除或静止段裁剪")
+        raise ValueError("至少需要启用 IQR、静止段裁剪、电流力控裁剪、结束标志或插头阶段标签中的一项")
     editor = DatasetEditor(input_path)
     plan = batch_tools.build_batch_plan(
         editor,
         **opts,
-        include_curves=include_curves,
+        include_curves=False,
         max_curve_episodes=opt_int_from_data(data, "max_curve_episodes", 80),
         max_curve_points=opt_int_from_data(data, "max_curve_points", 260),
         max_curve_dims=opt_int_from_data(data, "max_curve_dims", 8),
     )
+    if add_success:
+        plan = success_labels.prepare_plan(
+            editor,
+            batch_plan=plan,
+            **{key: opts[key] for key in (
+                "trim_static_edges", "motion_threshold", "margin_frames",
+                "min_static_frames", "joint_indices",
+            )},
+        )
+    if add_plug:
+        plan = plug_labels.prepare_plan(
+            editor, batch_plan=plan, overrides=data.get("plug_labels_overrides"),
+        )
+        # Label-only exports must preserve the already collected 100Hz context too.
+        if (editor.root / "dual_rate").is_dir():
+            trim_force = True
+            plan["plug_labels"]["preserves_dual_rate"] = True
+    if include_curves:
+        plan["curve_previews"] = batch_tools.build_curve_previews(
+            editor, plan["length_deletions"], plan["static_trims"],
+            max_episodes=opt_int_from_data(data, "max_curve_episodes", 80),
+            max_points=opt_int_from_data(data, "max_curve_points", 260),
+            max_dims=opt_int_from_data(data, "max_curve_dims", 8),
+        )
+        if add_plug:
+            labels_by_episode = {r["input_episode_index"]: r for r in plan["plug_labels"]["episodes"]}
+            for curve in plan["curve_previews"]:
+                row = labels_by_episode.get(curve["episode_index"])
+                if row and row["status"] != "unresolved" and not row["all_zero"]:
+                    curve.update(plug_start=row["start_frame"], plug_end=row["release_frame"])
+    if trim_force:
+        force_plan = force_crop.prepare_force_control_crop(editor, batch_plan=plan)
+        plan["force_control_crop"] = force_plan.preview()
     return editor, plan
 
 
@@ -4316,6 +4647,33 @@ def api_batch_tools_preview():
         return jsonify({"error": str(e)}), 400
 
 
+@app.route("/api/batch_tools/plug_video")
+def api_batch_tools_plug_video():
+    """Stateless video review; never replaces the visual editor's loaded dataset."""
+    try:
+        root = Path(request.args.get("input_path", "")).resolve(strict=True)
+        info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
+        episode = int(request.args.get("episode_index", "-1"))
+        camera = request.args.get("camera", "")
+        key = "observation.images." + camera
+        if key not in info.get("features", {}) or info["features"][key].get("dtype") != "video":
+            abort(404)
+        episodes = [json.loads(line)["episode_index"] for line in
+                    (root / "meta/episodes.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if episode not in episodes:
+            abort(404)
+        chunk = episode // int(info.get("chunks_size", 1000))
+        relative = info.get("video_path", "videos/chunk-{chunk_index:03d}/{video_key}/episode_{episode_index:06d}.mp4").format(
+            chunk_index=chunk, episode_chunk=chunk, episode_index=episode, video_key=key,
+        )
+        path = (root / relative).resolve(strict=True)
+        if not path.is_relative_to(root):
+            abort(403)
+        return send_file(str(path), mimetype="video/mp4", conditional=True)
+    except (ValueError, OSError, KeyError):
+        abort(404)
+
+
 @app.route("/api/batch_tools/episode_curve", methods=["POST"])
 def api_batch_tools_episode_curve():
     data = request.get_json() or {}
@@ -4343,6 +4701,10 @@ def api_batch_tools_episode_curve():
             max_points=opt_int_from_data(data, "max_curve_points", 260),
             max_dims=opt_int_from_data(data, "max_curve_dims", 8),
         )
+        if plan.get("plug_labels"):
+            row = next((r for r in plan["plug_labels"]["episodes"] if r["input_episode_index"] == ep_idx), None)
+            if row and row["status"] != "unresolved" and not row["all_zero"]:
+                curve.update(plug_start=row["start_frame"], plug_end=row["release_frame"])
         return jsonify({"success": True, "curve": curve})
     except Exception as e:
         log.exception("加载 episode 曲线失败")
@@ -4364,13 +4726,47 @@ def api_batch_tools_run():
         editor, plan = _build_batch_editor_and_plan(data, include_curves=False)
         if plan["keep_episodes"] <= 0 and not data.get("allow_empty", False):
             return jsonify({"error": "当前设置会删除全部 episode；如确实需要，请勾选允许删空"}), 400
+        label_plan = plan.get("success_labels")
+        plug_plan = plan.get("plug_labels")
+        if plug_plan:
+            plug_labels.validate_export(plug_plan, data.get("plug_labels_preview_token"))
+            if out_path.exists() or out_path.is_relative_to(input_path) or input_path.is_relative_to(out_path):
+                raise ValueError("插头标签必须另存到独立且尚不存在的新目录。")
+        if label_plan:
+            success_labels.validate_output_path(input_path, out_path)
+        force_plan = None
+        if plan.get("force_control_crop", {}).get("enabled"):
+            force_plan = force_crop.prepare_force_control_crop(editor, batch_plan=plan)
+            force_crop.validate_output_path(force_plan, output_root=out_path)
         set_save_progress("prepare", "正在准备批量裁剪", "正在应用批处理计划...", 0, 1, True)
         result = batch_tools.apply_batch_plan(editor, plan)
+        if label_plan:
+            set_save_progress("success_labels", "正在添加结束标志", "按最终保留帧写入 success 字段...", 0, 1, True)
+            success_labels.apply_labels(editor, label_plan)
+        if plug_plan:
+            set_save_progress("plug_labels", "正在添加插头阶段标签", "按裁剪映射写入 insertion_phase（0 / 1）...", 0, 1, True)
+            plug_labels.apply_labels(editor, plug_plan)
         editor.save_as(
             str(out_path),
             set_save_progress,
             skip_video_stats=bool(data.get("skip_video_stats", False)),
+            force_control_crop=force_plan,
+            strict_video_crop=bool(label_plan or plug_plan),
         )
+        if force_plan is not None:
+            saved_force_manifest = json.loads(
+                (out_path / "meta/force_control_crop.json").read_text(encoding="utf-8")
+            )
+            result["force_control_crop"] = {
+                **force_plan.preview(),
+                "complete": True,
+                "manifest": "meta/force_control_crop.json",
+                "quality": saved_force_manifest["quality"],
+            }
+        if label_plan:
+            result["success_labels"] = success_labels.write_manifest(out_path, label_plan)
+        if plug_plan:
+            result["plug_labels"] = plug_labels.write_manifest(out_path, plug_plan)
         stats_keys = _read_saved_stats_keys(out_path)
         set_save_progress("done", "保存完成", f"数据集已保存到: {out_path}", 1, 1, False)
         return jsonify({
@@ -5835,4 +6231,3 @@ if __name__ == "__main__":
         print(f"  关节配置: {_joint_config_override}")
     print()
     app.run(host=args.host, port=args.port, debug=False, threaded=True)
-

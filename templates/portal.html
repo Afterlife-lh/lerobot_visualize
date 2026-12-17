@@ -53,6 +53,7 @@
         .card .icon-verify { background: linear-gradient(135deg, #11998e, #38ef7d); }
         .card .icon-image { background: linear-gradient(135deg, #a855f7, #6366f1); }
         .card .icon-batch { background: linear-gradient(135deg, #0f766e, #2563eb); }
+        .card .icon-force { background: linear-gradient(135deg, #ea580c, #dc2626); }
         .card .icon-training { background: linear-gradient(135deg, #1d4ed8, #059669); }
         .card .icon-health { background: linear-gradient(135deg, #059669, #34d399); }
 
@@ -131,6 +132,20 @@
             </div>
             <h2>LeRobot 版本转换</h2>
             <p>在 LeRobot 数据集 v2.0 / v2.1 / v3.0 之间互转：v2.1 ⇄ v3.0、v2.1 → v2.0。转换过程全程进度可视化，结束后支持左右目录对比。</p>
+            <span class="badge badge-ready">可用</span>
+        </a>
+
+        <a class="card" href="/force-zero">
+            <div class="icon icon-force">
+                <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="8"/>
+                    <path d="M12 8v8"/>
+                    <path d="M8 12h8"/>
+                    <path d="M4 4l3 3"/>
+                </svg>
+            </div>
+            <h2>力值归零处理</h2>
+            <p>以每个 episode 前 15 帧的六维平均力值作为零点，批量处理全部轨迹并另存为新的 LeRobot 数据集。</p>
             <span class="badge badge-ready">可用</span>
         </a>
 

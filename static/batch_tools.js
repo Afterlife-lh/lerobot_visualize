@@ -4,6 +4,7 @@ let currentCurves = new Map();
 let progressTimer = null;
 let browseTarget = null;
 let lastPreviewPayload = null;
+let previewGeneration = 0;
 
 function readNumber(id) {
     const v = $(id).value.trim();
@@ -17,6 +18,10 @@ function payload() {
         auto_length_iqr: $('auto-length-iqr').checked,
         iqr_multiplier: readNumber('iqr-multiplier') ?? 1.5,
         trim_static_edges: $('trim-static').checked,
+        trim_force_control: $('trim-force-control').checked,
+        add_success_labels: $('add-success-labels').checked,
+        add_plug_labels: $('add-plug-labels').checked,
+        ...(typeof plugLabelPayload === 'function' ? plugLabelPayload() : {}),
         motion_threshold: readNumber('motion-threshold') ?? 10,
         margin_frames: readNumber('margin-frames') ?? 0,
         min_static_frames: readNumber('min-static-frames') ?? 1,
@@ -107,6 +112,7 @@ function summaryItem(num, label, cls = '') {
 }
 
 function renderSummary(plan) {
+    const force = plan.force_control_crop;
     const iqr = plan.length_iqr || {};
     const iqrText = iqr.enabled && iqr.lower !== null
         ? `${fmtFixed(iqr.lower)} - ${fmtFixed(iqr.upper)}`
@@ -140,12 +146,73 @@ function renderSummary(plan) {
                 Q1 ${esc(fmtFixed(iqr.q1))} · Q3 ${esc(fmtFixed(iqr.q3))}<br>
                 IQR ${esc(fmtFixed(iqr.iqr))} · k ${esc(fmtFixed(iqr.multiplier, 2))}
             </div>
-        </div>`;
+        </div>
+        ${force?.enabled ? `<div class="summary-card">
+            <h3>电流 / 夹爪同步裁剪</h3>
+            <div class="summary-pair">
+                ${summaryItem(fmtInt(force.episodes), '对齐 episodes', 'ok')}
+                ${summaryItem(fmtInt(force.decision_frames), '对齐决策帧', 'ok')}
+            </div>
+            <div class="iqr-sub">保留原始物理时钟；完整原始上下文另存至 force_control_source/。</div>
+        </div>` : ''}`;
+}
+
+function renderForceQuality(quality) {
+    const panel = $('force-quality');
+    panel.innerHTML = '';
+    panel.style.display = quality ? 'block' : 'none';
+    if (!quality) return;
+    const warned = quality.warning_episode_count || 0;
+    const limits = quality.thresholds_ms || {};
+    const rows = (quality.warning_episodes || []).map(ep => {
+        const counts = ep.issue_counts || {};
+        return `<tr>
+            <td>${esc(ep.output_episode_index)} / ${esc(ep.original_episode_index)}</td>
+            <td>${fmtInt(ep.warning_samples)}</td>
+            <td>${fmtInt(counts.sample_gap || 0)}</td>
+            <td>${fmtFixed(ep.max_sample_gap_ms, 2)} ms</td>
+            <td>${fmtInt(counts.current_feedback_age || 0)} / ${fmtInt(counts.joint_feedback_age || 0)} / ${fmtInt(counts.gripper_feedback_age || 0)}</td>
+            <td>${fmtInt(counts.feedback_time_missing || 0)}</td>
+        </tr>`;
+    }).join('');
+    panel.className = `force-quality ${warned ? 'warning' : ''}`;
+    panel.innerHTML = `<b>电流 / 夹爪时序质量：${warned ? `${fmtInt(warned)} 段存在警告` : '未发现时序警告'}</b>
+        <p>采样间隔 / 反馈年龄超过 ${fmtFixed(limits.sample_gap, 0)} / ${fmtFixed(limits.feedback_age, 0)} ms 会提示。仅报告，不自动删帧、不插值电流。</p>
+        ${rows ? `<div class="quality-scroll"><table><thead><tr>
+            <th>输出 / 原始 episode</th><th>异常样本</th><th>间隔异常</th><th>最大间隔</th><th>过旧：电流 / 关节 / 夹爪</th><th>缺时间戳</th>
+        </tr></thead><tbody>${rows}</tbody></table></div>` : ''}
+        <p>导出后完整位置和分类计数见 meta/force_control_quality.json。结构错误会阻止导出；局部警告不改变保留片段。</p>`;
 }
 
 function renderPlan(plan) {
     renderSummary(plan);
+    renderForceQuality(plan.force_control_crop?.quality);
+    renderSuccessLabels(plan.success_labels);
+    if (typeof renderPlugLabels === 'function') renderPlugLabels(plan.plug_labels);
     renderEpisodeSelector(plan);
+}
+
+function renderSuccessLabels(labels) {
+    const panel = $('success-labels-report');
+    panel.innerHTML = '';
+    panel.style.display = labels ? 'block' : 'none';
+    if (!labels) return;
+    panel.className = `force-quality ${labels.warning_episodes ? 'warning' : ''}`;
+    const rows = (labels.episodes || []).map(row => `<tr>
+        <td>${esc(row.output_episode_index)} / ${esc(row.source_episode_index)}</td>
+        <td>${fmtInt(row.detected_tail_frames)}</td>
+        <td>${fmtInt(row.success_frame_count)} (${fmtFixed(row.retained_success_seconds, 3)}s)</td>
+        <td>${row.success_frame_count ? `${esc(row.output_success_start)}–${esc(row.output_success_end)}` : '无，全部为 0'}</td>
+        <td>${esc(row.reason || '已标注')}</td>
+    </tr>`).join('');
+    panel.innerHTML = `<b>结束标志添加（秦锋实验用）</b>
+        <p>字段 success：[1] float32，0=未结束，1=成功。保留 ${fmtInt(labels.labeled_episodes)} 段的 ${fmtInt(labels.positive_frames)} 个成功帧；${fmtInt(labels.warning_episodes)} 段没有有效尾部静止段。</p>
+        <p>按 ${fmtFixed(labels.fps, 3)} FPS，最多保留 ${fmtInt(labels.frame_budget)} 帧（1 秒）。静止检测沿用左侧 action 滑窗及阈值；请人工确认任务确实成功。
+        ${labels.replaces_existing_success ? '已有 success 将被重新生成。' : ''}</p>
+        <div class="quality-scroll"><table><thead><tr>
+            <th>输出 / 原始 episode</th><th>候选尾部静止帧</th><th>成功帧 / 时长</th><th>输出成功帧范围（含端点）</th><th>状态 / 原因</th>
+        </tr></thead><tbody>${rows}</tbody></table></div>
+        <p>曲线绿色区域为保留的成功帧，红色为删除帧；完整映射保存至 meta/success_labels.json。</p>`;
 }
 
 const COLORS = ['#1f7aec', '#e11d48', '#059669', '#9333ea', '#d97706', '#0891b2', '#4f46e5', '#be123c'];
@@ -187,6 +254,11 @@ function curveSvg(item) {
     const startW = item.trim_start > 0 ? xScale(item.trim_start, maxX, left, pw) - left : 0;
     const endX = item.trim_end > 0 ? xScale(item.length - item.trim_end, maxX, left, pw) : left + pw;
     const endW = item.trim_end > 0 ? left + pw - endX : 0;
+    const phaseStart = item.plug_start ?? item.success_start;
+    const phaseEnd = item.plug_end ?? item.success_end;
+    const successX = phaseStart != null ? xScale(Math.max(0, phaseStart - 0.5), maxX, left, pw) : 0;
+    const successW = phaseEnd != null
+        ? xScale(Math.min(item.length - 1, phaseEnd + 0.5), maxX, left, pw) - successX : 0;
     const lines = item.series.map((ys, i) => {
         const d = linePath(xs, ys, lo, hi, maxX, left, top, pw, ph);
         return `<path d="${d}" fill="none" stroke="${COLORS[i % COLORS.length]}" stroke-width="1.4" opacity="0.92"/>`;
@@ -195,6 +267,7 @@ function curveSvg(item) {
         <rect x="${left}" y="${top}" width="${pw}" height="${ph}" fill="#fff"/>
         ${startW > 0 ? `<rect x="${left}" y="${top}" width="${startW}" height="${ph}" fill="#fecaca" opacity="0.45"/>` : ''}
         ${endW > 0 ? `<rect x="${endX}" y="${top}" width="${endW}" height="${ph}" fill="#fecaca" opacity="0.45"/>` : ''}
+        ${successW > 0 ? `<rect x="${successX}" y="${top}" width="${successW}" height="${ph}" fill="#86efac" opacity="0.5"/>` : ''}
         <line x1="${left}" y1="${top}" x2="${left}" y2="${top + ph}" stroke="#cfd8df"/>
         <line x1="${left}" y1="${top + ph}" x2="${left + pw}" y2="${top + ph}" stroke="#cfd8df"/>
         <text x="2" y="${top + 10}" font-size="10" fill="#60717f">${hi.toExponential(1)}</text>
@@ -232,10 +305,28 @@ function buildAffectedItems(plan) {
         if (item.length_reason) item.type = 'IQR 长度删除 + 静止段裁剪';
         byEp.set(ep, item);
     }
+    for (const row of plan.success_labels?.episodes || []) {
+        const ep = Number(row.input_episode_index);
+        const item = byEp.get(ep) || { episode_index: ep, type: '结束标志添加', trim_start: 0, trim_end: 0 };
+        item.length = item.length ?? row.input_frame_count;
+        item.success_frames = row.success_frame_count;
+        item.success_status = row.status;
+        if (!item.type.includes('结束标志')) item.type += ' + 结束标志';
+        byEp.set(ep, item);
+    }
+    for (const row of plan.plug_labels?.episodes || []) {
+        const ep = Number(row.input_episode_index);
+        const item = byEp.get(ep) || {episode_index:ep,type:'插头阶段标签',trim_start:0,trim_end:0};
+        item.length = row.input_frame_count;
+        item.plug_positive_frames = row.positive_frames;
+        if (!item.type.includes('插头阶段')) item.type += ' + 插头阶段标签';
+        byEp.set(ep,item);
+    }
     return Array.from(byEp.values()).sort((a, b) => a.episode_index - b.episode_index);
 }
 
 function renderEpisodeSelector(plan) {
+    const previousEpisode = $('episode-select').value;
     currentAffected = buildAffectedItems(plan);
     currentCurves = new Map((plan.curve_previews || []).map(item => [Number(item.episode_index), item]));
     const select = $('episode-select');
@@ -255,26 +346,31 @@ function renderEpisodeSelector(plan) {
         return `<option value="${item.episode_index}">Episode ${item.episode_index} · ${item.length} 帧 · ${esc(item.type)}${suffix}</option>`;
     }).join('');
     $('affected-note').textContent = `共 ${currentAffected.length} 个受影响 episode，选择一个查看动作曲线`;
-    select.value = String(currentAffected[0].episode_index);
+    select.value = currentAffected.some(row => String(row.episode_index) === previousEpisode)
+        ? previousEpisode : String(currentAffected[0].episode_index);
     renderSelectedEpisode();
 }
 
 async function renderSelectedEpisode() {
     const ep = Number($('episode-select').value);
+    if (typeof plugCanSwitchEpisode === 'function' && !plugCanSwitchEpisode(ep)) return;
     const item = currentAffected.find(x => x.episode_index === ep);
     if (!item) return;
+    if (typeof renderPlugEpisode === 'function') renderPlugEpisode(ep);
     $('episode-info').innerHTML = [
         infoChip(item.episode_index, 'Episode'),
         infoChip(item.length, '长度'),
         infoChip(item.type, '处理类型'),
         infoChip(item.trim_start || 0, '裁剪开头'),
         infoChip(item.trim_end || 0, '裁剪结尾'),
+        ...(item.success_frames == null ? [] : [infoChip(item.success_frames, '保留成功帧')]),
         infoChip(item.max_motion == null ? '-' : Number(item.max_motion).toExponential(3), '最大运动量'),
     ].join('');
     const curve = currentCurves.get(ep);
     if (!curve) {
         $('curve-panel').innerHTML = '<div class="empty">正在加载此 episode 的曲线...</div>';
         await loadEpisodeCurve(ep);
+        if (Number($('episode-select').value) !== ep) return;
         const loaded = currentCurves.get(ep);
         if (!loaded) {
             $('curve-panel').innerHTML = '<div class="empty">此 episode 没有 action/state 曲线数据</div>';
@@ -305,35 +401,51 @@ function infoChip(value, label) {
 
 async function loadEpisodeCurve(ep) {
     if (!lastPreviewPayload) return;
+    const requestPayload = lastPreviewPayload;
     try {
         const data = await post('/api/batch_tools/episode_curve', {
-            ...lastPreviewPayload,
+            ...requestPayload,
             episode_index: ep,
             max_curve_points: 260,
             max_curve_dims: 8,
         });
-        if (data.curve) currentCurves.set(Number(ep), data.curve);
+        if (lastPreviewPayload === requestPayload && data.curve) currentCurves.set(Number(ep), data.curve);
     } catch (e) {
         status(`加载 Episode ${ep} 曲线失败: ${e.message}`, 'error');
     }
 }
 
 async function preview() {
+    if ($('add-plug-labels').checked && typeof plugHasDraft === 'function' && plugHasDraft()) {
+        status('请先点击“应用本段修订”或“恢复自动结果”，再重新预览。','warning'); return;
+    }
     status('正在生成预览...');
+    const generation = ++previewGeneration;
     setBusy(true);
     try {
         lastPreviewPayload = payload();
-        const data = await post('/api/batch_tools/preview', lastPreviewPayload);
+        const requestPayload = lastPreviewPayload;
+        const data = await post('/api/batch_tools/preview', requestPayload);
+        if (generation !== previewGeneration || requestPayload.input_path !== $('input-path').value.trim()) return;
         renderPlan(data.plan);
-        status('预览完成', 'ok');
+        const warned = data.plan.force_control_crop?.quality?.warning_episode_count || 0;
+        const labelWarnings = data.plan.success_labels?.warning_episodes || 0;
+        const plugWarnings = data.plan.plug_labels?.unresolved_episodes || 0;
+        const notes = [warned ? `${warned} 段存在高频质量警告，不会自动删帧` : '',
+            labelWarnings ? `${labelWarnings} 段未找到有效尾部静止段，success 将全部为 0` : '',
+            plugWarnings ? `${plugWarnings} 段插头标签边界未决，需手动调整或设为全0后才能保存` : ''].filter(Boolean);
+        status(notes.length ? `预览完成：${notes.join('；')}。详见右侧报告。` : '预览完成', notes.length ? 'warning' : 'ok');
     } catch (e) {
         status(e.message, 'error');
     } finally {
-        setBusy(false);
+        if (generation === previewGeneration) setBusy(false);
     }
 }
 
 async function run() {
+    if ($('add-plug-labels').checked && typeof plugHasDraft === 'function' && plugHasDraft()) {
+        status('本段边界修改尚未应用，请先应用修订，避免保存旧标签。','warning'); return;
+    }
     const body = payload();
     if (!body.output_path) {
         status('请指定输出数据集路径', 'error');
@@ -345,6 +457,9 @@ async function run() {
     startProgressPolling();
     try {
         const data = await post('/api/batch_tools/run', body);
+        if (data.plan.force_control_crop && data.result?.force_control_crop?.quality) {
+            data.plan.force_control_crop.quality = data.result.force_control_crop.quality;
+        }
         renderPlan(data.plan);
         updateProgress({ title: '保存完成', detail: `数据集已保存到: ${data.path}`, percent: 100, current: 1, total: 1 });
         const keys = data.stats_keys || [];
@@ -354,7 +469,18 @@ async function run() {
         const stateNote = hasState
             ? `已计算数值统计: ${numericKeys.join(', ') || 'observation.state'}`
             : `未在 stats.json 中发现 observation.state，已有 keys: ${keys.join(', ') || 'none'}`;
-        status(`保存完成: ${data.path}\n${skipNote}${stateNote}`, hasState ? 'ok' : 'error');
+        const forceNote = data.result?.force_control_crop?.complete
+            ? '\n电流/夹爪及决策时间已同步裁剪，映射见 meta/force_control_crop.json；完整滤波上下文已另存。'
+            : '';
+        const warned = data.result?.force_control_crop?.quality?.warning_episode_count || 0;
+        const qualityNote = data.result?.force_control_crop?.complete
+            ? `\n高频质量报告：meta/force_control_quality.json；${warned} 段有警告，未自动删除样本。`
+            : '';
+        const labelResult = data.result?.success_labels;
+        const successNote = labelResult?.complete
+            ? `\n已写入 success：${labelResult.positive_frames} 个成功帧；${labelResult.warning_episodes} 段无有效尾部静止段。映射见 meta/success_labels.json。` : '';
+        const plugNote = data.result?.plug_labels?.complete ? `\n已写入 insertion_phase：1=${data.result.plug_labels.positive_frames}帧，0=${data.result.plug_labels.zero_frames}帧；边界记录见 meta/plug_alignment_labels.json。` : '';
+        status(`保存完成: ${data.path}\n${skipNote}${stateNote}${forceNote}${qualityNote}${successNote}${plugNote}`, !hasState ? 'error' : (warned || labelResult?.warning_episodes) ? 'warning' : 'ok');
     } catch (e) {
         status(e.message, 'error');
         updateProgress({ title: '执行失败', detail: e.message, percent: 0 });

@@ -330,6 +330,8 @@ def build_episode_curve_preview(
         "trim_end": int(trim_row.get("trim_end", 0)) if trim_row else 0,
         "keep_start": int(trim_row.get("keep_start", 0)) if trim_row else 0,
         "keep_end": int(trim_row.get("keep_end", n_rows - 1)) if trim_row else n_rows - 1,
+        "success_start": trim_row.get("success_start") if trim_row else None,
+        "success_end": trim_row.get("success_end") if trim_row else None,
     }
 
 

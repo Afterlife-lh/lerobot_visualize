@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>力值归零处理 - LeRobot 工具箱</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; min-height: 100vh; color: #263238;
+            background: #f1f4f7;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+        header {
+            padding: 16px 24px; color: #fff; background: #172033;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.18);
+        }
+        header a { color: #cbd5e1; text-decoration: none; font-size: 13px; }
+        header a:hover { color: #fff; }
+        header h1 { margin: 12px 0 4px; font-size: 22px; }
+        header p { margin: 0; color: #aebbd0; font-size: 13px; }
+        main {
+            width: min(1120px, calc(100% - 32px)); margin: 24px auto 40px;
+            display: grid; grid-template-columns: minmax(360px, 0.9fr) minmax(420px, 1.1fr);
+            gap: 18px; align-items: start;
+        }
+        .panel {
+            background: #fff; border: 1px solid #e0e6ec; border-radius: 12px;
+            padding: 22px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+        }
+        h2 { margin: 0 0 18px; font-size: 17px; }
+        .field { margin-bottom: 16px; }
+        label { display: block; margin-bottom: 7px; color: #52616d; font-size: 13px; font-weight: 650; }
+        input {
+            width: 100%; height: 38px; padding: 0 11px; border: 1px solid #cfd8df;
+            border-radius: 7px; color: #263238; background: #fff; font-size: 13px;
+        }
+        input:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, .12); }
+        .path-row { display: grid; grid-template-columns: minmax(0, 1fr) 42px; gap: 8px; }
+        .browse-btn {
+            height: 38px; border: 1px solid #cfd8df; border-radius: 7px; background: #fff;
+            color: #52616d; cursor: pointer; font-size: 17px;
+        }
+        .browse-btn:hover { color: #2563eb; border-color: #2563eb; background: #f7fbff; }
+        .rule {
+            margin: 4px 0 18px; padding: 14px 15px; border: 1px solid #dbeafe;
+            border-radius: 9px; background: #eff6ff; color: #1e3a8a; font-size: 13px; line-height: 1.7;
+        }
+        .rule strong { color: #1d4ed8; }
+        .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
+        .chip { padding: 4px 8px; border-radius: 999px; color: #1e40af; background: #dbeafe; font-size: 11px; }
+        .warning {
+            margin: 0 0 18px; padding: 11px 13px; border-radius: 8px;
+            background: #fff7ed; color: #9a3412; font-size: 12px; line-height: 1.6;
+        }
+        .actions { display: flex; gap: 10px; align-items: center; }
+        button.action {
+            height: 38px; padding: 0 17px; border: 0; border-radius: 7px;
+            color: #fff; background: #2563eb; font-size: 13px; font-weight: 700; cursor: pointer;
+        }
+        button.action:hover { background: #1d4ed8; }
+        button.action:disabled { opacity: .55; cursor: not-allowed; }
+        .subtle { color: #78909c; font-size: 12px; }
+        .progress-box { margin-top: 4px; }
+        .progress-title { color: #17202a; font-size: 14px; font-weight: 750; }
+        .progress-detail { min-height: 20px; margin-top: 6px; color: #60717f; font-size: 12px; }
+        .progress-track { height: 12px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: #e7edf3; }
+        .progress-fill { width: 0%; height: 100%; background: linear-gradient(90deg, #2563eb, #06b6d4); transition: width .25s ease; }
+        .progress-meta { margin-top: 7px; color: #60717f; font-size: 11px; text-align: right; }
+        .status { display: none; margin-top: 16px; padding: 11px 13px; border-radius: 8px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
+        .status.error { display: block; color: #991b1b; background: #fef2f2; }
+        .status.ok { display: block; color: #166534; background: #f0fdf4; }
+        .result-card {
+            display: none; margin-top: 18px; padding: 14px; border: 1px solid #bbf7d0;
+            border-radius: 9px; background: #f0fdf4; color: #166534; font-size: 13px; line-height: 1.7;
+        }
+        .result-card code { word-break: break-all; }
+        .meta-note { margin-top: 18px; color: #78909c; font-size: 12px; line-height: 1.6; }
+        @media (max-width: 820px) {
+            main { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <a href="/">← 工具箱</a>
+        <h1>力值归零处理</h1>
+        <p>批量处理所有轨迹，为每个 episode 建立独立的六维力值零点</p>
+    </header>
+
+    <main>
+        <section class="panel">
+            <h2>处理设置</h2>
+
+            <div class="field">
+                <label for="input-path">输入数据集路径</label>
+                <div class="path-row">
+                    <input id="input-path" type="text" placeholder="例如 C:\\data\\dataset">
+                    <button class="browse-btn dir-browse-btn" data-target="input-path" type="button" title="浏览目录">📁</button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label for="output-path">输出数据集路径（必须是不存在的新目录）</label>
+                <div class="path-row">
+                    <input id="output-path" type="text" placeholder="例如 C:\\data\\dataset_force_zeroed">
+                    <button class="browse-btn dir-browse-btn" data-target="output-path" type="button" title="选择输出目录">📁</button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label for="force-key">六维力值字段</label>
+                <input id="force-key" type="text" value="observation.force" spellcheck="false">
+            </div>
+
+            <div class="rule">
+                每个 episode 单独处理：计算该轨迹<strong>前 15 帧</strong>的六维平均值
+                <strong>(fx, fy, fz, mx, my, mz)</strong> 作为零值，然后从该 episode 的全部力值中减去这个零值。
+                轨迹帧数不足 15 时使用该轨迹的全部帧。
+                <div class="chips">
+                    <span class="chip">全部 episode</span>
+                    <span class="chip">原数据不改写</span>
+                    <span class="chip">输出 force_zero.json 记录零值</span>
+                </div>
+            </div>
+
+            <div class="warning">
+                为避免覆盖数据，输出目录只接受不存在的路径；请不要把输出目录放在输入数据集内部。
+                处理过程中会复制视频，并沿用原视频统计，不要求重新解码视频。
+            </div>
+
+            <div class="actions">
+                <button class="action" id="start-btn" type="button">开始力值归零处理</button>
+                <span class="subtle" id="run-hint">后台处理期间可以保持此页面打开</span>
+            </div>
+            <div id="status" class="status"></div>
+        </section>
+
+        <section class="panel">
+            <h2>处理进度</h2>
+            <div class="progress-box">
+                <div class="progress-title" id="progress-title">尚未开始</div>
+                <div class="progress-detail" id="progress-detail">选择输入和输出路径后开始处理。</div>
+                <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+                <div class="progress-meta" id="progress-meta">0%</div>
+            </div>
+            <div id="result-card" class="result-card"></div>
+            <div class="meta-note">
+                输出数据集会保留原有的 episode、Parquet、视频、任务和字段元数据；数值统计会按归零后的力值重新计算。
+                每个 episode 的零值及实际使用帧数会写入输出目录的 <code>meta/force_zero.json</code>。
+            </div>
+        </section>
+    </main>
+
+    <script src="/static/dir_browser.js"></script>
+    <script src="/static/force_zero.js"></script>
+</body>
+</html>
